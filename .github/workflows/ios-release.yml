@@ -1,0 +1,137 @@
+name: Build iOS 12 AppSync IPA
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+
+    steps:
+      - name: Checkout patch and build repository
+        uses: actions/checkout@v6
+
+      - name: Fetch pinned official sources and apply iOS patches
+        run: python3 scripts/prepare.py
+
+      - name: Install build tools
+        timeout-minutes: 10
+        run: bash .work/koreader/platform/ios/setup-ci.sh
+
+      - name: Validate launch storyboard
+        run: |
+          xcrun --sdk iphoneos ibtool --errors --warnings --notices \
+            --minimum-deployment-target 12.0 \
+            --target-device iphone --target-device ipad \
+            --compile "${RUNNER_TEMP}/LaunchScreen.storyboardc" \
+            .work/koreader/platform/ios/LaunchScreen.storyboard
+
+      - name: Calculate native cache key
+        id: native-key
+        env:
+          NATIVE_CONFIG_HASH: ${{ hashFiles('sources.lock.json', 'patches/base/**', 'patches/koreader/**', 'overlay/make/ios.mk', 'overlay/platform/ios/project.yml', 'overlay/platform/ios/compat.c', 'overlay/platform/ios/apply-base-patches.sh', 'overlay/platform/ios/patches/**') }}
+        run: |
+          set -euo pipefail
+          key="$( {
+            printf '%s\n' ios-native-v2-ios12 "${RUNNER_ARCH}" "${GITHUB_WORKSPACE}" "${NATIVE_CONFIG_HASH}"
+            git -C .work/koreader/base rev-parse HEAD
+            xcodebuild -version
+            cmake --version
+            meson --version
+            ninja --version
+            make --version
+          } | shasum -a 256 | cut -d ' ' -f 1 )"
+          printf 'name=ios-native-%s\n' "${key}" >> "${GITHUB_OUTPUT}"
+
+      # Native build files contain absolute paths. Include the workspace,
+      # architecture, upstream pins and tool versions in the key.
+      # Artifacts can be reused across tags; Actions caches are tag-scoped.
+      - name: Restore native build artifact
+        id: native-cache
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_NAME: ${{ steps.native-key.outputs.name }}
+        run: |
+          set -euo pipefail
+          artifact_id="$(gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/artifacts" \
+            -f name="${CACHE_NAME}" -F per_page=100 \
+            --jq '.artifacts | map(select(.expired == false)) | .[0].id // empty')"
+          if [ -z "${artifact_id}" ]; then
+            echo 'hit=false' >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          gh api "repos/${GITHUB_REPOSITORY}/actions/artifacts/${artifact_id}/zip" \
+            > "${RUNNER_TEMP}/ios-native.zip"
+          unzip -q "${RUNNER_TEMP}/ios-native.zip" -d "${RUNNER_TEMP}/ios-native-cache"
+          mkdir -p .work/koreader/base/build
+          tar -xzf "${RUNNER_TEMP}/ios-native-cache/ios-native.tar.gz" -C .work/koreader/base/build
+          test -f .work/koreader/base/build/arm64-apple-ios12.0/cmake/build.ninja
+          echo 'hit=true' >> "${GITHUB_OUTPUT}"
+
+      - name: Build native libraries and generate project
+        working-directory: .work/koreader
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/dist"
+          if ! make TARGET=ios IOS_DEPLOYMENT_TARGET=12.0 PARALLEL_JOBS=3 xcodeproj \
+              2>&1 | tee "${GITHUB_WORKSPACE}/dist/ios-native-build.log"; then
+            awk '/error:|FAILED:|CMake Error/' "${GITHUB_WORKSPACE}/dist/ios-native-build.log"
+            exit 1
+          fi
+
+      - name: Archive native build
+        if: steps.native-cache.outputs.hit != 'true'
+        run: |
+          tar -cf - -C .work/koreader/base/build arm64-apple-ios12.0 \
+            | gzip -1 > "${RUNNER_TEMP}/ios-native.tar.gz"
+
+      - name: Save native build artifact
+        if: steps.native-cache.outputs.hit != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.native-key.outputs.name }}
+          path: ${{ runner.temp }}/ios-native.tar.gz
+          archive: true
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Build and package IPA
+        run: bash scripts/build.sh
+
+      - name: Upload IPA and source manifest
+        uses: actions/upload-artifact@v7
+        with:
+          name: KOReader-ios12-arm64-appsync
+          path: |
+            dist/*.ipa
+            dist/source-manifest.json
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-build-diagnostics
+          path: dist/*.log
+          retention-days: 7
+          if-no-files-found: ignore

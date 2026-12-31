@@ -1,0 +1,344 @@
+diff --git a/ffi/SDL3.lua b/ffi/SDL3.lua
+index 03d0bb4f4e42afe13747c1d3d5124e2dd810e281..d5b4beedf7a420631d4a5c47defef475de2074d6 100644
+--- a/ffi/SDL3.lua
++++ b/ffi/SDL3.lua
+@@ -161,9 +161,51 @@ function S.open(w, h, x, y)
+         S.w = S.win_w
+         S.h = S.win_h
+     end
++    -- Default: no safe-area inset (entire window is usable).
++    S.window_pixel_w = S.w
++    S.window_pixel_h = S.h
++    S.safe_left = 0
++    S.safe_top = 0
++    S.safe_right = 0
++    S.safe_bottom = 0
++
++    if os.getenv("KO_IOS") == "1" then
++        ffi.cdef[[
++            void ko_ios_get_safe_area_pixels(int *t, int *r, int *b, int *l);
++        ]]
++        S.applyIOSSafeArea(S.window_pixel_w, S.window_pixel_h)
++    end
++
+     S.texture = S.createTexture()
+ end
+ 
++-- Query iOS' UIWindow.safeAreaInsets and recompute S.w/S.h to letterbox
++-- the bb inside the notch/home-indicator bezel. Called from S.open()
++-- and again from framebuffer:resize() (e.g. on device rotation).
++-- Returns true if the inset values changed.
++function S.applyIOSSafeArea(window_w, window_h)
++    if os.getenv("KO_IOS") ~= "1" then return false end
++    local t = ffi.new("int[1]", 0)
++    local r = ffi.new("int[1]", 0)
++    local b = ffi.new("int[1]", 0)
++    local l = ffi.new("int[1]", 0)
++    ffi.C.ko_ios_get_safe_area_pixels(t, r, b, l)
++    local new_top, new_right = tonumber(t[0]), tonumber(r[0])
++    local new_bottom, new_left = tonumber(b[0]), tonumber(l[0])
++    local changed = new_top ~= S.safe_top or new_right ~= S.safe_right
++        or new_bottom ~= S.safe_bottom or new_left ~= S.safe_left
++        or window_w ~= S.window_pixel_w or window_h ~= S.window_pixel_h
++    S.window_pixel_w = window_w
++    S.window_pixel_h = window_h
++    S.safe_top = new_top
++    S.safe_right = new_right
++    S.safe_bottom = new_bottom
++    S.safe_left = new_left
++    S.w = window_w - new_left - new_right
++    S.h = window_h - new_top - new_bottom
++    return changed
++end
++
+ function S.startTextInput()
+     -- Start delivering Unicode text as well as keypresses - this will
+     -- handle things like Shift-numbers and letters according to the layout
+@@ -535,6 +577,27 @@ function S.waitForEvent(sec, usec)
+     local scale_x = S.w / S.win_w
+     local scale_y = S.h / S.win_h
+ 
++    -- Convert a normalized finger coordinate (0..1 over the full window)
++    -- into bb (safe-area) pixel coordinates. On platforms without a
++    -- safe-area inset (everywhere but iOS) this collapses to the
++    -- previous `tfinger.x * S.w` behaviour.
++    --
++    -- Taps that land inside the bezel (under the notch / over the home
++    -- indicator) get clamped to the nearest canvas edge so they still
++    -- register on the closest UI element instead of being dropped.
++    local function fingerToBBX(nx)
++        local x = nx * S.window_pixel_w - S.safe_left
++        if x < 0 then return 0 end
++        if x >= S.w then return S.w - 1 end
++        return x
++    end
++    local function fingerToBBY(ny)
++        local y = ny * S.window_pixel_h - S.safe_top
++        if y < 0 then return 0 end
++        if y >= S.h then return S.h - 1 end
++        return y
++    end
++
+     -- if we got an event, examine it here and generate events for koreader
+     if event.type == SDL.SDL_EVENT_KEY_DOWN then
+         genEmuEvent(C.EV_KEY, event.key.key, 1)
+@@ -607,7 +670,7 @@ function S.waitForEvent(sec, usec)
+ 
+         if is_finger then
+             slot = getFingerSlot(event)
+-            genTouchMoveEvent(event, slot, event.tfinger.x * S.w, event.tfinger.y * S.h)
++            genTouchMoveEvent(event, slot, fingerToBBX(event.tfinger.x), fingerToBBY(event.tfinger.y))
+         else
+             if pointers[0] and pointers[0].down then
+                 slot = 0 -- left mouse button down
+@@ -639,8 +702,8 @@ function S.waitForEvent(sec, usec)
+             return false, C.EINTR
+         end
+ 
+-        local x = is_finger and event.tfinger.x * S.w or event.button.x * scale_x
+-        local y = is_finger and event.tfinger.y * S.h or event.button.y * scale_y
++        local x = is_finger and fingerToBBX(event.tfinger.x) or event.button.x * scale_x
++        local y = is_finger and fingerToBBY(event.tfinger.y) or event.button.y * scale_y
+         genTouchUpEvent(event, slot, x, y)
+         if is_finger then
+             finger_pointers[tonumber(event.tfinger.fingerID)] = nil
+@@ -664,8 +727,8 @@ function S.waitForEvent(sec, usec)
+         else -- SDL_BUTTON_LEFT
+             slot = 0
+         end
+-        local x = is_finger and event.tfinger.x * S.w or event.button.x * scale_x
+-        local y = is_finger and event.tfinger.y * S.h or event.button.y * scale_y
++        local x = is_finger and fingerToBBX(event.tfinger.x) or event.button.x * scale_x
++        local y = is_finger and fingerToBBY(event.tfinger.y) or event.button.y * scale_y
+         if not is_finger then
+             setPointerDownState(slot, true, x, y)
+         end
+@@ -691,6 +754,17 @@ function S.waitForEvent(sec, usec)
+              or event.type == SDL.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+              or event.type == SDL.SDL_EVENT_WINDOW_MOVED) then
+         genEmuEvent(C.EV_SDL, event.type, event.window)
++    elseif event.type == SDL.SDL_EVENT_DID_ENTER_FOREGROUND
++            or event.type == SDL.SDL_EVENT_WILL_ENTER_FOREGROUND
++            or event.type == SDL.SDL_EVENT_DID_ENTER_BACKGROUND
++            or event.type == SDL.SDL_EVENT_WILL_ENTER_BACKGROUND
++            or event.type == SDL.SDL_EVENT_LOW_MEMORY
++            or event.type == SDL.SDL_EVENT_TERMINATING then
++        -- iOS app lifecycle: forward to the device layer so it can
++        -- force a refresh on resume (the SDL renderer/texture state
++        -- can be invalidated while backgrounded, leaving the screen
++        -- looking frozen until something redraws).
++        genEmuEvent(C.EV_SDL, event.type, nil)
+ 
+     --- Gamepad support ---
+     -- For debugging it can be helpful to use:
+diff --git a/ffi/blitbuffer.lua b/ffi/blitbuffer.lua
+index e2e1209264b3b6894f9b829498409ad2d92c708e..97d24be0dd4521df6008a6f2a757399a750e0597 100644
+--- a/ffi/blitbuffer.lua
++++ b/ffi/blitbuffer.lua
+@@ -723,7 +723,14 @@ end
+ -- so, when flipping the buffer for Android's window, ffi/framebuffer_android.lua
+ -- just does an invertblitFrom instead of a blitFrom if the screen bb is flagged as inverted,
+ -- as the only way this could happen is with nightmode enabled.
+-if os.getenv("IS_ANDROID") then
++if os.getenv("IS_ANDROID") or os.getenv("KO_IOS") == "1" then
++    -- iOS uses the same trick as Android: ignore the inverse flag for
++    -- CBB eligibility so KOReader's UI drawing always takes the fast C
++    -- path. We're stuck on interpreter-only LuaJIT here, so falling
++    -- back to the Lua blitter (what stock canUseCbb does in night mode)
++    -- grinds the UI to a halt. framebuffer_SDL3.lua handles the actual
++    -- inversion at SDL_UpdateTexture time via invertblitFrom into a
++    -- scratch buffer.
+     BB_mt.__index.canUseCbbTogether = BB.getUseCBB
+     BB_mt.__index.canUseCbb = BB.getUseCBB
+ else
+diff --git a/ffi/framebuffer_SDL3.lua b/ffi/framebuffer_SDL3.lua
+index 73b517b35a04d3fa19242a870a5b7c264c6712d9..7ad4f1d259dbfef945aed7fabafd8f3baec3d667 100644
+--- a/ffi/framebuffer_SDL3.lua
++++ b/ffi/framebuffer_SDL3.lua
+@@ -3,6 +3,15 @@ local SDL = require("ffi/SDL3")
+ local BB = require("ffi/blitbuffer")
+ local util = require("ffi/util")
+ local ffi = require("ffi")
++
++-- SDL_FRect's struct body isn't in SDL3_h.lua (only the typedef);
++-- declare it here so we can construct SDL_RenderTexture dest rects.
++ffi.cdef[[
++    struct SDL_FRect { float x; float y; float w; float h; };
++    bool SDL_SetRenderDrawColor(struct SDL_Renderer *, unsigned char r,
++                                unsigned char g, unsigned char b,
++                                unsigned char a);
++]]
+ local framebuffer = {
+     -- this blitbuffer will be used when we use refresh emulation
+     sdl_bb = nil,
+@@ -50,6 +59,16 @@ function framebuffer:resize(w, h)
+         h = SDL.win_h
+     end
+ 
++    -- iOS rotation / status-bar visibility changes both the window
++    -- size and the safe-area insets; re-query so the bb is re-sized to
++    -- the new safe area in the next _newBB call below.
++    SDL.applyIOSSafeArea(w, h)
++    if SDL.safe_left ~= 0 or SDL.safe_top ~= 0
++            or SDL.safe_right ~= 0 or SDL.safe_bottom ~= 0 then
++        w = SDL.w
++        h = SDL.h
++    end
++
+     if not self.dummy then
+         self:_newBB(w, h)
+         SDL.w = w
+@@ -75,6 +94,10 @@ function framebuffer:_newBB(w, h)
+     local inverse
+ 
+     if self.sdl_bb then self.sdl_bb:free() end
++    if self.invert_scratch_bb then
++        self.invert_scratch_bb:free()
++        self.invert_scratch_bb = nil
++    end
+     if self.bb then
+         rotation = self.bb:getRotation()
+         inverse = self.bb:getInverse() == 1
+@@ -113,6 +136,24 @@ function framebuffer:_render(bb, x, y, w, h)
+     local bb_rect = bb:viewport(x, y, w, h)
+     local sdl_rect = SDL.rect(px, py, pw, ph)
+ 
++    -- iOS night mode: bb pixels are non-inverted (CBB has been told to
++    -- ignore the inverse flag for performance), so invert the dirty
++    -- region into a scratch buffer right before SDL copies it.
++    -- invertblitFrom is a fast C XOR; doing this here keeps UI drawing
++    -- on the CBB fast path.
++    if os.getenv("KO_IOS") == "1" and bb:getInverse() == 1 then
++        if not self.invert_scratch_bb
++                or self.invert_scratch_bb:getWidth() ~= bb:getWidth()
++                or self.invert_scratch_bb:getHeight() ~= bb:getHeight()
++                or self.invert_scratch_bb:getType() ~= bb:getType() then
++            if self.invert_scratch_bb then self.invert_scratch_bb:free() end
++            self.invert_scratch_bb = BB.new(bb:getWidth(), bb:getHeight(), bb:getType())
++        end
++        local scratch_rect = self.invert_scratch_bb:viewport(x, y, w, h)
++        scratch_rect:invertblitFrom(bb_rect)
++        bb_rect = scratch_rect
++    end
++
+     if not bb_emu then
+         SDL.SDL.SDL_UpdateTexture(SDL.texture, sdl_rect, bb_rect.data, bb_rect.stride)
+     else
+@@ -128,8 +169,26 @@ function framebuffer:_render(bb, x, y, w, h)
+         SDL.SDL.SDL_UpdateTexture(SDL.texture, sdl_rect, vbuf, pw * 4)
+     end
+ 
++    -- Match the bezel color to night-mode state so the letterbox
++    -- bars blend with KOReader's UI: white in normal mode, black in
++    -- night mode. bb:getInverse() == 1 when night mode is on.
++    if bb:getInverse() == 1 then
++        SDL.SDL.SDL_SetRenderDrawColor(SDL.renderer, 0, 0, 0, 0xFF)
++    else
++        SDL.SDL.SDL_SetRenderDrawColor(SDL.renderer, 0xFF, 0xFF, 0xFF, 0xFF)
++    end
+     SDL.SDL.SDL_RenderClear(SDL.renderer)
+-    SDL.SDL.SDL_RenderTexture(SDL.renderer, SDL.texture, nil, nil)
++    if SDL.safe_left ~= 0 or SDL.safe_top ~= 0
++            or SDL.safe_right ~= 0 or SDL.safe_bottom ~= 0 then
++        -- Render the bb into the safe-area sub-rect of the window so
++        -- the iOS notch / home indicator don't sit on top of the UI.
++        -- SDL_RenderTexture takes SDL_FRect (floats); RenderClear above
++        -- has already painted the bezel area to match night-mode state.
++        local dst = ffi.new("SDL_FRect", SDL.safe_left, SDL.safe_top, SDL.w, SDL.h)
++        SDL.SDL.SDL_RenderTexture(SDL.renderer, SDL.texture, nil, dst)
++    else
++        SDL.SDL.SDL_RenderTexture(SDL.renderer, SDL.texture, nil, nil)
++    end
+     SDL.SDL.SDL_RenderPresent(SDL.renderer)
+ end
+ 
+@@ -165,6 +224,10 @@ function framebuffer:setWindowIcon(icon)
+ end
+ 
+ function framebuffer:close()
++    if self.invert_scratch_bb then
++        self.invert_scratch_bb:free()
++        self.invert_scratch_bb = nil
++    end
+     SDL.SDL.SDL_DestroyRenderer(SDL.renderer)
+     SDL.SDL.SDL_Quit()
+ end
+diff --git a/ffi/util.lua b/ffi/util.lua
+index 2b600a93a07d699cfe795373099ad5eddad08565..495a1575bf5eda1d710716018049fe57bc2b150e 100644
+--- a/ffi/util.lua
++++ b/ffi/util.lua
+@@ -338,6 +338,10 @@ end
+ --                       as waitpid will return -1 w/ an ECHILD errno.
+ -- NOTE: Assumes the target platform is POSIX compliant.
+ function util.runInSubProcess(func, with_pipe, double_fork)
++    -- Interactive two-way subprocesses cannot run inline.
++    if os.getenv("KO_IOS") == "1" and with_pipe == "bidi" then
++        return false, "bidirectional subprocesses are unavailable on iOS"
++    end
+     local parent_read_fd, parent_write_fd
+     local child_read_fd, child_write_fd
+     if with_pipe then
+@@ -353,6 +357,63 @@ function util.runInSubProcess(func, with_pipe, double_fork)
+             parent_write_fd, child_read_fd = pipe[1], pipe[0]
+         end
+     end
++    -- iOS: fork() is forbidden by the sandbox (returns -1). Run the
++    -- work inline on the calling thread instead and hand back a sentinel
++    -- pid. waitpid on a non-existent pid returns -1 (ECHILD), which
++    -- isSubProcessDone() treats as "already done" — so callers like
++    -- coverbrowser see the task complete without ever knowing it didn't
++    -- actually run in a child. Trade-off: the UI is blocked for the
++    -- duration of `func` (typically book-metadata extraction).
++    --
++    -- For with_pipe callers (ReaderThumbnail), the parent reads from
++    -- parent_read_fd asynchronously. Inline write() to a real pipe
++    -- would deadlock on payloads bigger than the 64KB pipe buffer
++    -- (thumbnails are ~200KB), so we redirect through a temp file:
++    -- "child" writes to the temp fd, we hand the parent a separate
++    -- read fd opened on the same file, then unlink so the file is
++    -- collected when both fds close.
++    --
++    -- We deliberately bail out *before* the before-fork hooks below: we
++    -- never fork on iOS, so subsystem stop/restart isn't needed.
++    if ffi.os == "OSX" and os.getenv("KO_IOS") == "1" then
++        local parent_fd_for_caller
++        if with_pipe then
++            -- Close the pipe we already created — we don't need it.
++            C.close(parent_read_fd)
++            C.close(child_write_fd)
++            -- mkstemp + unlink-after-open gives us a self-cleaning
++            -- temp file with both ends already-fd-backed.
++            ffi.cdef[[ int mkstemp(char *); int unlink(const char *); ]]
++            -- iOS sandboxes apps; use $TMPDIR (the per-app tmp dir).
++            local template = (os.getenv("TMPDIR") or "/tmp") .. "/koreader-pipeXXXXXX"
++            -- Trim trailing slash if TMPDIR has one (NSTemporaryDirectory does).
++            template = template:gsub("//+", "/")
++            local tmpl = ffi.new("char[?]", #template + 1, template)
++            child_write_fd = C.mkstemp(tmpl)
++            if child_write_fd < 0 then
++                return false, "mkstemp failed: "..ffi.string(C.strerror(ffi.errno()))
++            end
++            parent_fd_for_caller = C.open(tmpl, 0)  -- O_RDONLY
++            if parent_fd_for_caller < 0 then
++                C.close(child_write_fd)
++                C.unlink(tmpl)
++                return false, "reopen failed: "..ffi.string(C.strerror(ffi.errno()))
++            end
++            C.unlink(tmpl)  -- file lives on via the open fds
++        end
++        local ok, err = xpcall(function()
++            func(C.getpid(), child_write_fd)
++        end, debug.traceback)
++        if not ok then
++            print("error in inline 'subprocess' (iOS):", err)
++        end
++        if child_write_fd then
++            C.close(child_write_fd)
++        end
++        -- Pid that's guaranteed to be ours, so waitpid will return ECHILD
++        -- → isSubProcessDone() → true.
++        return tonumber(C.getpid()), parent_fd_for_caller
++    end
+     -- Run before-fork hooks in the parent.  Callers (e.g. the SDL backend) use
+     -- this to stop subsystem threads that may hold glibc malloc arena locks.
+     -- If such a thread is mid-malloc when fork() is called, glibc's atfork

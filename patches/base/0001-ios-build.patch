@@ -1,0 +1,394 @@
+diff --git a/Makefile.defs b/Makefile.defs
+index 6240b3be0ceef207ac3105197cf5b89420199402..e91afe00ce6a741ee55a63954971070c40dc5b53 100644
+--- a/Makefile.defs
++++ b/Makefile.defs
+@@ -185,6 +185,31 @@ else ifeq ($(TARGET), macos)
+ 	SDL=builtin
+ 	EMULATE_READER=1
+ 	DARWIN = 1
++else ifeq ($(TARGET), ios)
++	# Real cross-compile target (no EMULATE_READER): host (macOS) compiler
++	# is clang, but we point it at the iOS SDK + iOS triple.
++	SDL=builtin
++	DARWIN = 1
++	IOS = 1
++	# Monolithic build: collapse the ~30 thirdparty dylibs into a single
++	# libkoreader-monolibtic.dylib so iOS launch only does one dlopen +
++	# code-signature pass instead of dozens.
++	MONOLIBTIC ?= 1
++	IOS_PLATFORM ?= iphoneos
++	IOS_ARCH ?= arm64
++	IOS_DEPLOYMENT_TARGET ?= 12.0
++	ifeq ($(IOS_PLATFORM), iphonesimulator)
++		IOS_TRIPLE := $(IOS_ARCH)-apple-ios$(IOS_DEPLOYMENT_TARGET)-simulator
++	else
++		IOS_TRIPLE := $(IOS_ARCH)-apple-ios$(IOS_DEPLOYMENT_TARGET)
++	endif
++	IOS_SDK_PATH := $(shell xcrun --sdk $(IOS_PLATFORM) --show-sdk-path)
++	ifeq (,$(IOS_SDK_PATH))
++		$(error could not locate iOS SDK for platform '$(IOS_PLATFORM)' (xcrun failed))
++	endif
++	# Autoconf-compatible host triple (no `aarch64-apple-darwin-clang`
++	# binary actually exists; we override tool names below).
++	CHOST := aarch64-apple-darwin
+ else ifneq (,$(filter android android-arm android-arm64 android-x86 android-x86_64,$(TARGET)))
+   ANDROID=1
+   MONOLIBTIC?=1
+@@ -261,8 +286,16 @@ endif
+ 
+ ifdef DARWIN
+   USE_CLANG = 1
+-  BREW_PREFIX := $(shell brew --prefix)
+-  export MACOSX_DEPLOYMENT_TARGET := $(or $(MACOSX_DEPLOYMENT_TARGET),$(shell sw_vers -productVersion))
++  ifndef IOS
++    BREW_PREFIX := $(shell brew --prefix)
++    export MACOSX_DEPLOYMENT_TARGET := $(or $(MACOSX_DEPLOYMENT_TARGET),$(shell sw_vers -productVersion))
++  endif
++  # Note: deliberately *not* exporting IPHONEOS_DEPLOYMENT_TARGET for IOS.
++  # When set in the environment, plain `clang` (used by meson's native
++  # sanity probe) starts targeting iOS by default, producing an unsigned
++  # iOS binary that macOS SIGKILLs at run. The deployment target is
++  # already encoded in the `-target arm64-apple-iosX.Y` flag baked into
++  # CC/CXX, and CMAKE_OSX_DEPLOYMENT_TARGET is set via the toolchain file.
+ endif
+ 
+ ifneq ($(CCACHE),)
+@@ -333,6 +366,17 @@ else
+ 	QFLAGS:=
+ endif
+ 
++# iOS: cross-compile via host clang plus -target / -isysroot.
++# Done after the USE_CLANG block so we override CC/CXX without breaking
++# CHOST-based logic for other targets.
++ifdef IOS
++	IOS_TARGET_FLAGS := -target $(IOS_TRIPLE) -isysroot $(IOS_SDK_PATH)
++	CC := clang $(IOS_TARGET_FLAGS)
++	CXX := clang++ $(IOS_TARGET_FLAGS)
++	HOSTCC := clang
++	HOSTCXX := clang++
++endif
++
+ # set cross-compiler/host AR LD RANLIB
+ ifdef ANDROID
+ 	STRIP:=llvm-strip
+@@ -342,6 +386,16 @@ ifdef ANDROID
+ 	OBJCOPY:=llvm-objcopy
+ 	RANLIB:=llvm-ranlib
+ 	READELF:=llvm-readelf
++else ifdef IOS
++	# CHOST is set for autoconf compatibility but no $(CHOST)-tool
++	# binaries exist; use the unprefixed ones (xcrun would also work).
++	STRIP:=strip
++	AR:=ar
++	LD:=ld
++	NM:=nm
++	OBJCOPY:=objcopy
++	RANLIB:=ranlib
++	READELF:=readelf
+ else ifdef CHOST
+ 	STRIP:=$(CHOST)-strip
+ 	AR:=$(CHOST)-ar
+@@ -398,11 +452,13 @@ else
+   BASE_CFLAGS += -DNDEBUG
+ endif
+ ifdef DARWIN
+-  # Work around Apple clang bug: `/usr/local/include` is inserted
+-  # at the start of the system include path list, above any other
+-  # entries, including `-isystem …` options passed on the command
+-  # line (cf. https://stackoverflow.com/a/66377265).
+-  BASE_CFLAGS += -idirafter /usr/local/include
++  ifndef IOS
++    # Work around Apple clang bug: `/usr/local/include` is inserted
++    # at the start of the system include path list, above any other
++    # entries, including `-isystem …` options passed on the command
++    # line (cf. https://stackoverflow.com/a/66377265).
++    BASE_CFLAGS += -idirafter /usr/local/include
++  endif
+ else
+   # Trim down binary size (when combined with linker `--gc-sections`).
+   BASE_CFLAGS += -fdata-sections -ffunction-sections
+@@ -885,6 +941,7 @@ set(CMAKE_INSTALL_INCLUDEDIR include CACHE FILEPATH "install directory: includes
+ set(CMAKE_INSTALL_LIBDIR     lib     CACHE FILEPATH "install directory: libraries")
+ 
+ set(APPLE $(DARWIN))
++set(IOS $(IOS))
+ set(LINUX $(if $(DARWIN)$(WIN32),,1))
+ set(WIN32 $(WIN32))
+ 
+@@ -902,7 +959,17 @@ $(cmake_toolchain)
+ # NOTE: use Linux for Android too (cf. https://github.com/taka-no-me/android-cmake and
+ # https://android.googlesource.com/platform/ndk/+/master/build/cmake/android.toolchain.cmake)
+ # In the meantime, I'll be sitting in the corner, crying hysterically.
+-set(CMAKE_SYSTEM_NAME $(if $(DARWIN),Darwin,$(if $(WIN32),Windows,Linux)))
++set(CMAKE_SYSTEM_NAME $(if $(IOS),iOS,$(if $(DARWIN),Darwin,$(if $(WIN32),Windows,Linux))))
++
++# iOS-specific knobs (CMake's built-in iOS support handles SDK + arch
++# selection when CMAKE_SYSTEM_NAME is iOS).
++$(if $(IOS),set(CMAKE_OSX_SYSROOT $(IOS_PLATFORM)))
++$(if $(IOS),set(CMAKE_OSX_ARCHITECTURES $(IOS_ARCH)))
++$(if $(IOS),set(CMAKE_OSX_DEPLOYMENT_TARGET $(IOS_DEPLOYMENT_TARGET)))
++# CMake on iOS defaults executables to MACOSX_BUNDLE, which several
++# thirdparty CMakeLists are not prepared for (they call install(TARGETS …)
++# without a BUNDLE DESTINATION). We don't ship CLI helpers anyway.
++$(if $(IOS),set(CMAKE_MACOSX_BUNDLE OFF))
+ 
+ # Magical value that inhibits all of CMake's own NDK handling code. (Or shit goes boom.)
+ $(if $(ANDROID),set(CMAKE_SYSTEM_VERSION 1))
+@@ -983,7 +1050,9 @@ set(GLIBC_VERSION_MAX  $(GLIBC_VERSION_MAX))
+ 
+ # Platform flags.
+ set(ANDROID        $(ANDROID))
++set(APPLE          $(DARWIN))
+ set(CERVANTES      $(CERVANTES))
++set(IOS            $(IOS))
+ set(KINDLE         $(KINDLE))
+ set(KOBO           $(KOBO))
+ set(LEGACY         $(LEGACY))
+@@ -1014,9 +1083,12 @@ CXXFLAGS = []
+ LDFLAGS = ['-L$(abspath $(STAGING_DIR)/lib)']
+ 
+ [binaries]
+-c = [CCACHE, '$(strip $(REALCC))']
++# Split CC/CXX into token lists because they may carry extra flags
++# (e.g. iOS bakes `-target ... -isysroot ...` into them); meson treats
++# the first list element as the binary and the rest as default args.
++c = [CCACHE, $(patsubst %,'%'$(comma),$(REALCC))]
+ # c_ld
+-cpp = [CCACHE, '$(strip $(REALCXX))']
++cpp = [CCACHE, $(patsubst %,'%'$(comma),$(REALCXX))]
+ # cpp_ld
+ ar = '$(strip $(AR))'
+ nm = '$(strip $(NM))'
+@@ -1044,9 +1116,12 @@ else
+ MESON_CROSS_TOOLCHAIN = $(CMAKE_DIR)/meson_cross_toolchain.ini
+ MESON_HOST_TOOLCHAIN = $(CMAKE_DIR)/meson_host_toolchain.ini
+ 
+-MESON_CROSS_SYSTEM = $(if $(ANDROID),android,linux)
++MESON_CROSS_SYSTEM = $(if $(IOS),ios,$(if $(ANDROID),android,linux))
+ ifneq (,$(filter aarch64-%,$(TARGET_MACHINE)))
+   MESON_CROSS_CPU_FAMILY = aarch64
++else ifneq (,$(filter arm64-%,$(TARGET_MACHINE)))
++  # Meson uses 'aarch64' as the canonical cpu_family for 64-bit ARM.
++  MESON_CROSS_CPU_FAMILY = aarch64
+ else ifneq (,$(filter arm-% armv7a-%,$(TARGET_MACHINE)))
+   MESON_CROSS_CPU_FAMILY = arm
+ else ifneq (,$(filter i686-%,$(TARGET_MACHINE)))
+@@ -1071,15 +1146,16 @@ endef
+ 
+ define meson_host_toolchain
+ 
+-[constants]
+-CCACHE = $(if $(CCACHE),'$(CCACHE)','env')
+-
+ [binaries]
+-c = [CCACHE, '$(strip $(HOSTCC))']
++# Don't wrap the native compiler in ccache: native helpers built here
++# (e.g. fribidi's gen-unicode-version) are invoked as part of meson's
++# sanity probe, and on macOS arm64 ccache-linked binaries have been
++# observed to lose their linker signature, getting SIGKILL'd at run.
++c = [$(patsubst %,'%'$(comma),$(HOSTCC))]
+ # c_ld
+-cpp = [CCACHE, '$(strip $(HOSTCXX))']
++cpp = [$(patsubst %,'%'$(comma),$(HOSTCXX))]
+ # cpp_ld
+-ar = '$(strip $(HOSTSTRIP))'
++ar = '$(strip $(HOSTAR))'
+ ranlib = '$(strip $(HOSTRANLIB))'
+ strip = 'true'
+ 
+diff --git a/cmake/CMakeLists.txt b/cmake/CMakeLists.txt
+index 0021005f1d0baf9cdc4e94f161348e4059d55d56..33ec36a7e3f32e8ac674518003b891b19c8c3005 100644
+--- a/cmake/CMakeLists.txt
++++ b/cmake/CMakeLists.txt
+@@ -92,15 +92,24 @@ endfunction()
+ 
+ # }}}.
+ 
+-# Ensure `MACOSX_DEPLOYMENT_TARGET` is set, and `CMAKE_OSX_DEPLOYMENT_TARGET` matches.
++# Ensure the Apple deployment target is set consistently. On macOS we
++# also require the corresponding env var so autotools builds pick it up.
++# On iOS we deliberately *don't* set the env var (it would make plain
++# `clang` invocations auto-target iOS) — the toolchain encodes the
++# version via `-target arm64-apple-iosX.Y` instead.
+ if(APPLE)
+-    if(NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} OR "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
+-        message(FATAL_ERROR "$MACOSX_DEPLOYMENT_TARGET is not set")
++    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET)
++        message(FATAL_ERROR "CMAKE_OSX_DEPLOYMENT_TARGET is not set")
+     endif()
+-    if(NOT "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL CMAKE_OSX_DEPLOYMENT_TARGET)
+-        message(FATAL_ERROR "$MACOSX_DEPLOYMENT_TARGET / CMAKE_OSX_DEPLOYMENT_TARGET discrepancy: \"$ENV{MACOSX_DEPLOYMENT_TARGET}\" != \"${CMAKE_OSX_DEPLOYMENT_TARGET}\"")
++    if(NOT IOS)
++        if(NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET} OR "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
++            message(FATAL_ERROR "$MACOSX_DEPLOYMENT_TARGET is not set")
++        endif()
++        if(NOT "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL CMAKE_OSX_DEPLOYMENT_TARGET)
++            message(FATAL_ERROR "$MACOSX_DEPLOYMENT_TARGET / CMAKE_OSX_DEPLOYMENT_TARGET discrepancy: \"$ENV{MACOSX_DEPLOYMENT_TARGET}\" != \"${CMAKE_OSX_DEPLOYMENT_TARGET}\"")
++        endif()
+     endif()
+-    message(STATUS "OSX deployment target: ${CMAKE_OSX_DEPLOYMENT_TARGET}")
++    message(STATUS "Apple deployment target: ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+ endif()
+ 
+ set(COMPILER_LIB_EXTRA_SEARCH_PATHS)
+diff --git a/thirdparty/cmake_modules/koreader_thirdparty_libs.cmake b/thirdparty/cmake_modules/koreader_thirdparty_libs.cmake
+index e69b7421f57847e4c11041e11f5fddd752fbf441..3c699035b49197545e969b369a250233f904cca5 100644
+--- a/thirdparty/cmake_modules/koreader_thirdparty_libs.cmake
++++ b/thirdparty/cmake_modules/koreader_thirdparty_libs.cmake
+@@ -61,7 +61,7 @@ target_include_directories(_crengine__crengine INTERFACE ${THIRDPARTY_DIR}/kpvcr
+ 
+ # czmq
+ set(LIBRARIES)
+-if(NOT APPLE AND NOT ANDROID)
++if(NOT APPLE AND NOT ANDROID AND NOT IOS)
+     list(APPEND LIBRARIES rt)
+ endif()
+ declare_dependency(czmq::czmq MONOLIBTIC czmq zmq LIBRARIES ${LIBRARIES})
+@@ -125,7 +125,7 @@ set(SSL_LIBS)
+ if(MONOLIBTIC)
+     list(APPEND CRYPTO_LIBS pthread)
+     list(APPEND SSL_LIBS pthread)
+-    if(NOT ANDROID)
++    if(NOT ANDROID AND NOT APPLE AND NOT IOS)
+         list(APPEND CRYPTO_LIBS rt)
+         list(APPEND SSL_LIBS rt)
+     endif()
+@@ -141,7 +141,7 @@ declare_dependency(libwebp::webpdemux MONOLIBTIC webp webpdemux)
+ 
+ # libzmq
+ set(LIBRARIES)
+-if(NOT APPLE AND NOT ANDROID)
++if(NOT APPLE AND NOT ANDROID AND NOT IOS)
+     list(APPEND LIBRARIES rt)
+ endif()
+ if(MONOLIBTIC)
+diff --git a/thirdparty/czmq/cmake_tweaks.patch b/thirdparty/czmq/cmake_tweaks.patch
+index 0345f04ca553ec00dffeb99bf19679440f13a9ff..8a8d33a5d506f292ec1fae1b0ee1e92d721f3a7d 100644
+--- a/thirdparty/czmq/cmake_tweaks.patch
++++ b/thirdparty/czmq/cmake_tweaks.patch
+@@ -9,21 +9,25 @@
+  project(czmq)
+  enable_language(C)
+  enable_testing()
+-@@ -123,6 +123,13 @@
++@@ -123,6 +123,17 @@
+      set(MORE_LIBRARIES)
+  endif()
+  
+-+set(CMAKE_REQUIRED_LIBRARIES -lrt)
+-+check_symbol_exists(clock_gettime "time.h" HAVE_CLOCK_GETTIME)
+-+set(CMAKE_REQUIRED_LIBRARIES)
+-+if(HAVE_CLOCK_GETTIME)
+-+    list(APPEND MORE_LIBRARIES -lrt)
+++if(NOT APPLE)
+++    # Apple platforms have clock_gettime in libSystem; there's no
+++    # separate librt to link against (and adding -lrt fails the link).
+++    set(CMAKE_REQUIRED_LIBRARIES -lrt)
+++    check_symbol_exists(clock_gettime "time.h" HAVE_CLOCK_GETTIME)
+++    set(CMAKE_REQUIRED_LIBRARIES)
+++    if(HAVE_CLOCK_GETTIME)
+++        list(APPEND MORE_LIBRARIES -lrt)
+++    endif()
+ +endif()
+ +
+  list(APPEND CMAKE_MODULE_PATH "${SOURCE_DIR}")
+  set(OPTIONAL_LIBRARIES)
+  set(OPTIONAL_LIBRARIES_STATIC)
+-@@ -544,6 +549,7 @@
++@@ -544,6 +553,7 @@
+  ########################################################################
+  # executables
+  ########################################################################
+@@ -31,7 +35,7 @@
+  add_executable(
+      zmakecert
+      "${SOURCE_DIR}/src/zmakecert.c"
+-@@ -631,6 +637,7 @@
++@@ -631,6 +641,7 @@
+      ${OPTIONAL_LIBRARIES_STATIC}
+  )
+  endif()
+diff --git a/thirdparty/libk2pdfopt/CMakeLists.txt b/thirdparty/libk2pdfopt/CMakeLists.txt
+index faae6a82cb0bff83a46dc715a3d06971b8b3c4bc..022a741324f25bc8fc50304a32ccdfa27e00c071 100644
+--- a/thirdparty/libk2pdfopt/CMakeLists.txt
++++ b/thirdparty/libk2pdfopt/CMakeLists.txt
+@@ -4,6 +4,19 @@ if(NOT MONOLIBTIC)
+     list(APPEND PATCH_CMD COMMAND ${ISED} "\$p" -e "\$s|.*|include(${CMAKE_PATCH_FILE})|" lib/CMakeLists.txt)
+ endif()
+ 
++if(IOS)
++    # iOS marks system() as unavailable; even taking its address fails to
++    # compile. The willuslib helpers that call it are CLI/GUI utilities
++    # not reached from KOReader's FFI bindings, so rewrite `system(arg)`
++    # to `(0)` at patch time. Both call shapes survive: bare `system(x);`
++    # becomes `(0);`, `status=system(x);` becomes `status=(0);`.
++    foreach(_F filelist.c wfile.c wgs.c wgui.c win.c wsys.c wzfile.c)
++        list(APPEND PATCH_CMD COMMAND ${ISED}
++            "s|system(\\([^)]*\\))|(0)|g"
++            willuslib/${_F})
++    endforeach()
++endif()
++
+ list(APPEND CMAKE_ARGS
+     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+     -DBUILD_SHARED_LIBS=$<NOT:$<BOOL:${MONOLIBTIC}>>
+diff --git a/thirdparty/luajit/CMakeLists.txt b/thirdparty/luajit/CMakeLists.txt
+index e6d8348eae45b0d3398f57d9f6cb1af8880c6857..feaa0ebb0af537e91e7fd3ec0e5f82a1c02f3287 100644
+--- a/thirdparty/luajit/CMakeLists.txt
++++ b/thirdparty/luajit/CMakeLists.txt
+@@ -25,6 +25,35 @@ endif()
+ if(EMULATE_READER)
+     append_autotools_vars(BUILD_ARGS)
+     list(APPEND BUILD_ARGS TARGET_STRIP=true)
++elseif(IOS)
++    assert_var_defined(BASE_CFLAGS)
++    assert_var_defined(HOSTCC)
++    assert_var_defined(HOSTCFLAGS)
++    # iOS: no CHOST-prefixed cross-clang exists. Our CC/CXX already
++    # bake in `-target ... -isysroot ...`, so we override TARGET_CC
++    # directly and bypass the CROSS prefix mechanism. JIT is disabled
++    # because iOS forbids W^X memory without a special entitlement.
++    list(APPEND BUILD_ARGS
++        CC=${HOSTCC}
++        CFLAGS=${BASE_CFLAGS}
++        LDFLAGS=
++        "HOST_CC=${CCACHE} ${HOSTCC}"
++        HOST_CFLAGS=${HOSTCFLAGS}
++        HOST_LDFLAGS=
++        "TARGET_CC=${CC}"
++        # Override the static / dynamic CC vars too; they default to CC
++        # which on iOS would be the bare host clang (no -target/-isysroot).
++        "TARGET_STCC=${CC}"
++        "TARGET_DYNCC=${CC} -fPIC"
++        "TARGET_LD=${CC}"
++        "TARGET_AR=${AR} rcus"
++        "TARGET_CFLAGS=${CFLAGS} -DLUAJIT_DISABLE_JIT -DLUAJIT_SECURITY_STRHASH=0 -DLUAJIT_SECURITY_STRID=0"
++        TARGET_LDFLAGS=${LDFLAGS}
++        TARGET_RANLIB=${RANLIB}
++        TARGET_SHLDFLAGS=${LDFLAGS}
++        TARGET_SYS=iOS
++        TARGET_STRIP=true
++    )
+ else()
+     assert_var_defined(BASE_CFLAGS)
+     assert_var_defined(HOSTCC)
+diff --git a/thirdparty/sdcv/CMakeLists.txt b/thirdparty/sdcv/CMakeLists.txt
+index d5d3b9445e1d6c875f38eca1c0a7384d4828fcae..cdff5d8093ba107bf7333e42cf95f8cd8dd0564c 100644
+--- a/thirdparty/sdcv/CMakeLists.txt
++++ b/thirdparty/sdcv/CMakeLists.txt
+@@ -27,10 +27,11 @@ if(NOT HAS_ICONV)
+     string(APPEND GLIB2_LIBRARIES $<SEMICOLON> ${STAGING_DIR}/lib/libiconv.a)
+ endif()
+ if(APPLE)
+-    string(APPEND GLIB2_LIBRARIES
+-        $<SEMICOLON> "-framework Foundation"
+-        $<SEMICOLON> "-framework AppKit"
+-    )
++    string(APPEND GLIB2_LIBRARIES $<SEMICOLON> "-framework Foundation")
++    if(NOT IOS)
++        # AppKit is macOS-only; iOS uses UIKit (which sdcv doesn't need).
++        string(APPEND GLIB2_LIBRARIES $<SEMICOLON> "-framework AppKit")
++    endif()
+ else()
+     # Need pthread library and rt library on old glibc (for `clock_gettime`).
+     string(APPEND GLIB2_LIBRARIES $<SEMICOLON> -pthread)

@@ -1,0 +1,21 @@
+{
+  "koreader": {
+    "url": "https://github.com/koreader/koreader.git",
+    "commit": "9192014d8bd82a91dc1012473be0f238dedfdb54",
+    "version": "v2026.07.2"
+  },
+  "base": {
+    "url": "https://github.com/koreader/koreader-base.git",
+    "commit": "6e4bc81af4e04f78d81677a323a780a71b29702a"
+  },
+  "ios_deployment_target": "12.0",
+  "ios_arch": "arm64",
+  "xcode": "16.4",
+  "port_source": {
+    "upstream_url": "https://github.com/hezi/koreader-ios",
+    "url": "https://github.com/kkkykin/koreader-ios.git",
+    "commit": "beaa52e5f4796a48b5105ef7832b488780bf1392",
+    "base_url": "https://github.com/hezi/koreader-base-ios.git",
+    "base_commit": "6e4bafc0a0619cd69e0961933524581ebed9ef0d"
+  }
+}

@@ -1,0 +1,117 @@
+diff --git a/src/api/baseapi.cpp b/src/api/baseapi.cpp
+--- a/src/api/baseapi.cpp
++++ b/src/api/baseapi.cpp
+@@ -64,7 +64,9 @@
+ #include <cmath>    // for round, M_PI
+ #include <cstdint>  // for int32_t
+ #include <cstring>  // for strcmp, strcpy
+-#include <filesystem> // for std::filesystem
++#include <dirent.h>
++#include <sys/stat.h>
++#include <utility>
+ #include <fstream>  // for size_t
+ #include <iostream> // for std::cin
+ #include <locale>   // for std::locale::classic
+@@ -144,17 +146,45 @@
+
+ /* Add all available languages recursively.
+  */
+-static void addAvailableLanguages(const std::string &datadir,
+-                                  std::vector<std::string> *langs) {
+-  for (const auto& entry :
+-       std::filesystem::recursive_directory_iterator(datadir,
+-         std::filesystem::directory_options::follow_directory_symlink |
+-         std::filesystem::directory_options::skip_permission_denied)) {
+-    auto path = entry.path().lexically_relative(datadir);
+-    if (path.extension() == ".traineddata") {
+-      langs->push_back(path.replace_extension("").string());
+-    }
+-  }
++static void addAvailableLanguages(
++    const std::string &datadir, std::vector<std::string> *langs,
++    const std::string &prefix = "",
++    std::set<std::pair<dev_t, ino_t>> *ancestors = nullptr) {
++  std::unique_ptr<DIR, int (*)(DIR *)> directory(opendir(datadir.c_str()), closedir);
++  if (!directory) {
++    return;
++  }
++  struct stat directory_stat;
++  if (fstat(dirfd(directory.get()), &directory_stat) != 0) {
++    return;
++  }
++  std::set<std::pair<dev_t, ino_t>> local_ancestors;
++  if (ancestors == nullptr) {
++    ancestors = &local_ancestors;
++  }
++  const auto identity = std::make_pair(directory_stat.st_dev, directory_stat.st_ino);
++  if (!ancestors->insert(identity).second) {
++    return;
++  }
++  while (struct dirent *entry = readdir(directory.get())) {
++    if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) {
++      continue;
++    }
++    const std::string name = entry->d_name;
++    const std::string path = datadir + (datadir.empty() || datadir.back() != '/' ? "/" : "") + name;
++    struct stat entry_stat;
++    if (stat(path.c_str(), &entry_stat) != 0) {
++      continue;
++    }
++    const std::string relative_path = prefix + name;
++    if (S_ISDIR(entry_stat.st_mode)) {
++      addAvailableLanguages(path, langs, relative_path + "/", ancestors);
++    } else if (S_ISREG(entry_stat.st_mode) && name.size() > 12 &&
++               name.compare(name.size() - 12, 12, ".traineddata") == 0) {
++      langs->push_back(relative_path.substr(0, relative_path.size() - 12));
++    }
++  }
++  ancestors->erase(identity);
+ }
+
+ TessBaseAPI::TessBaseAPI()
+diff --git a/src/ccutil/ccutil.cpp b/src/ccutil/ccutil.cpp
+--- a/src/ccutil/ccutil.cpp
++++ b/src/ccutil/ccutil.cpp
+@@ -15,9 +15,14 @@
+
+ #include <cstdlib>
+ #include <cstring>    // for std::strrchrA
+-#include <filesystem> // for std::filesystem
++#include <sys/stat.h>
+
+ namespace tesseract {
++
++static bool pathExists(const std::string &path) {
++  struct stat info;
++  return stat(path.c_str(), &info) == 0;
++}
+
+ CCUtil::CCUtil()
+     : params_()
+@@ -47,7 +52,7 @@
+   const char *tessdata_prefix = getenv("TESSDATA_PREFIX");
+
+   // Ignore TESSDATA_PREFIX if there is no matching filesystem entry.
+-  if (tessdata_prefix != nullptr && !std::filesystem::exists(tessdata_prefix)) {
++  if (tessdata_prefix != nullptr && !pathExists(tessdata_prefix)) {
+     tprintf("Warning: TESSDATA_PREFIX %s does not exist, ignore it\n", tessdata_prefix);
+     tessdata_prefix = nullptr;
+   }
+@@ -59,7 +64,7 @@
+     /* Use tessdata prefix from the environment. */
+     datadir = tessdata_prefix;
+ #if defined(_WIN32)
+-  } else if (datadir.empty() || !std::filesystem::exists(datadir)) {
++  } else if (datadir.empty() || !pathExists(datadir)) {
+     /* Look for tessdata in directory of executable. */
+     char path[_MAX_PATH];
+     DWORD length = GetModuleFileName(nullptr, path, sizeof(path));
+@@ -69,7 +74,7 @@
+         *separator = '\0';
+         std::string subdir = path;
+         subdir += "/tessdata";
+-        if (std::filesystem::exists(subdir)) {
++        if (pathExists(subdir)) {
+           datadir = subdir;
+         }
+       }

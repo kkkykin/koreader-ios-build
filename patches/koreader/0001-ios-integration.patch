@@ -1,0 +1,144 @@
+diff --git a/.gitignore b/.gitignore
+index fd64f337d3a87f98685b191fa8fc665c2defdd88..9a16fb1f8f43c387398892bd7816df3ddb35b41d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -41,3 +41,9 @@ i18n
+ /.cproject
+ /.project
+ .gitignore~
++
++# Generated iOS products
++/KOReader.xcodeproj/
++/platform/ios/Info.plist
++/build/
++/dist/
+diff --git a/Makefile b/Makefile
+index fdbec9b0b2313fc385da4a041fe5812e1a9c824b..d45d3657a58d9878ca3925ee156f0fb2f3a30123 100644
+--- a/Makefile
++++ b/Makefile
+@@ -4,11 +4,15 @@ SOUND = $(INSTALL_DIR)/%
+ # koreader-base directory
+ KOR_BASE ?= base
+ 
++ifeq ($(TARGET), ios)
++IOS_DEPLOYMENT_TARGET ?= 12.0
++endif
++
+ include $(KOR_BASE)/Makefile.defs
+ 
+ RELEASE_DATE := $(shell git show -s --format=format:"%cd" --date=short HEAD)
+ # We want VERSION to carry the version of the KOReader main repo, not that of koreader-base
+-VERSION := $(shell git describe HEAD)
++VERSION := $(shell git describe HEAD 2>/dev/null || git rev-parse --short HEAD)
+ RELEASE_EPOCH := $(shell git log -1 --format='%cs' $(word 1,$(subst -, ,$(VERSION))))
+ # Only append date if we're not on a whole version, like v2018.11
+ ifneq (,$(findstring -,$(VERSION)))
+diff --git a/frontend/apps/reader/modules/readerrolling.lua b/frontend/apps/reader/modules/readerrolling.lua
+index 0fb68ff66b45651b70ecee916e83c0f1ee9c765d..8b4fd6e2589f887ff1c9b2798acc8b54b17118de 100644
+--- a/frontend/apps/reader/modules/readerrolling.lua
++++ b/frontend/apps/reader/modules/readerrolling.lua
+@@ -1898,6 +1898,17 @@ function ReaderRolling:tearDownRerenderingAutomation()
+ end
+ 
+ function ReaderRolling:_rerenderInBackground()
++    -- iOS: the inner subprocess sits in an infinite usleep loop waiting
++    -- for the parent to flip shared_state[2] over mmap. With our inline
++    -- runInSubProcess patch on iOS the "subprocess" runs on the main
++    -- thread, so that flip never happens and crengine ends up in a
++    -- wedged state that crashes later renders deep in LuaJIT FFI
++    -- (lj_cconv_ct_ct). Returning false is the supported "fork failed"
++    -- fallback — the rerender then happens at the next document reload.
++    if os.getenv("KO_IOS") == "1" then
++        return false
++    end
++
+     Device:enableCPUCores(2)
+ 
+     -- Set up mmap segment to exchange signals between main and sub processes
+diff --git a/frontend/device/sdl/device.lua b/frontend/device/sdl/device.lua
+index 0945d8169ca470cef86febb2c81fbcb4d59ee0c2..d6f3543772c173edfccd04abe92957c6045708b3 100644
+--- a/frontend/device/sdl/device.lua
++++ b/frontend/device/sdl/device.lua
+@@ -350,6 +350,14 @@ function Device:init()
+                 UIManager:broadcastEvent(Event:new("GamepadButtonUp", ev.value))
+             elseif ev.code == SDL.SDL.SDL_EVENT_TEXT_INPUT then
+                 UIManager:sendEvent(Event:new("TextInput", tostring(ev.value)))
++            elseif ev.code == SDL.SDL.SDL_EVENT_DID_ENTER_FOREGROUND then
++                -- iOS resume: SDL3's renderer/texture state may have
++                -- been invalidated while we were backgrounded — the
++                -- last frame is still on-screen but stale, and any
++                -- new bb writes are going into a texture that won't
++                -- composite. Force a full repaint to re-establish
++                -- the texture and present.
++                UIManager:setDirty("all", "full")
+             end
+         end,
+     }
+diff --git a/frontend/pluginloader.lua b/frontend/pluginloader.lua
+index b6c02e259f87560d51babcb19271312f9741d403..e37d662180dec82d5352b36518cf4161e23a1d12 100644
+--- a/frontend/pluginloader.lua
++++ b/frontend/pluginloader.lua
+@@ -43,6 +43,7 @@ local BUILTIN_PLUGINS = {
+     ["hello"] = true,
+     ["hotkeys"] = true,
+     ["httpinspector"] = true,
++    ["iosfilepicker"] = true,
+     ["japanese"] = true,
+     ["keepalive"] = true,
+     ["kosync"] = true,
+diff --git a/frontend/version.lua b/frontend/version.lua
+index e3629811ca56c39570c2806f99a90503c37484f5..4f01a1bf8e7e67f0ce1703ef32baa762a3796488 100644
+--- a/frontend/version.lua
++++ b/frontend/version.lua
+@@ -59,6 +59,12 @@ function Version:getShortVersion()
+         local rev = self:getCurrentRevision()
+         if (not rev or rev == "") then return "unknown" end
+         local year, month, point, revision = rev:match("v(%d%d%d%d)%.(%d%d)%.?(%d?%d?)-?(%d*)")
++        -- Personal builds may contain only a commit hash or a custom tag.
++        -- Keep that usable in HTTP User-Agent strings and plugin metadata.
++        if not year or not month then
++            self.short = rev
++            return self.short
++        end
+         self.short = year .. "." .. month
+         if point and point ~= "" then
+             self.short = self.short .. "." .. point
+diff --git a/reader.lua b/reader.lua
+index 0316af75b82855cb5b74a0b0a08762c422cba08a..34cd190cfcb92cc5b890a1ca1c99d30f4866bc94 100755
+--- a/reader.lua
++++ b/reader.lua
+@@ -156,6 +156,34 @@ end
+ -- Setup device
+ local Device = require("device")
+ 
++-- iOS: LuaJIT runs interpreter-only and there's a multi-second gap
++-- between SDL creating its window and the file browser actually
++-- rendering. Paint the KOReader logo as soon as the framebuffer
++-- exists, so the user sees something during the rest of bootup.
++if os.getenv("KO_IOS") == "1" then
++    local ok, err = pcall(function()
++        local BB = require("ffi/blitbuffer")
++        local RenderImage = require("ui/renderimage")
++        local screen = Device.screen
++        local sw, sh = screen:getWidth(), screen:getHeight()
++        local logo = RenderImage:renderImageFile("resources/koreader.png", false)
++        if not logo then
++            io.write("[ios splash] renderImageFile returned nil for resources/koreader.png\n")
++            return
++        end
++        local lw, lh = logo:getWidth(), logo:getHeight()
++        screen.bb:fill(BB.COLOR_WHITE)
++        screen.bb:blitFrom(logo,
++            math.floor((sw - lw) / 2),
++            math.floor((sh - lh) / 2),
++            0, 0, lw, lh)
++        screen:refreshFull(0, 0, sw, sh)
++        logo:free()
++        io.write("[ios splash] painted ", lw, "x", lh, " logo on ", sw, "x", sh, "\n")
++    end)
++    if not ok then io.write("[ios splash] failed: ", tostring(err), "\n") end
++end
++
+ -- Document renderers canvas
+ local CanvasContext = require("document/canvascontext")
+ CanvasContext:init(Device)

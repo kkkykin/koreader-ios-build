@@ -1,0 +1,29 @@
+diff --git a/thirdparty/cmake_modules/koreader_targets.cmake b/thirdparty/cmake_modules/koreader_targets.cmake
+index 4e405fc86f6af00cdcf7a20c898f66ac9119fd17..7a72256b6337eea6c99c68f27bde8748a1ca77f6 100644
+--- a/thirdparty/cmake_modules/koreader_targets.cmake
++++ b/thirdparty/cmake_modules/koreader_targets.cmake
+@@ -273,6 +273,9 @@ if(MONOLIBTIC)
+     )
+ 
+     function(setup_koreader_monolibtic)
++        if(IOS)
++            target_sources(koreader-monolibtic PRIVATE ${THIRDPARTY_DIR}/../../platform/ios/compat.c)
++        endif()
+         if(APPLE)
+             target_link_options(koreader-monolibtic PRIVATE -Wl,-dead_strip,-dead_strip_dylibs)
+         else()
+diff --git a/thirdparty/tesseract/CMakeLists.txt b/thirdparty/tesseract/CMakeLists.txt
+index 9a63e279d4ae4cbb44558fb772524fcb975ab60c..52801927ea7413d1aa050a3ce6c56731cad1443c 100644
+--- a/thirdparty/tesseract/CMakeLists.txt
++++ b/thirdparty/tesseract/CMakeLists.txt
+@@ -4,6 +4,10 @@ list(APPEND PATCH_FILES
+     no_debug_fonts.patch
+ )
+ 
++if(IOS)
++    list(APPEND PATCH_FILES ${CMAKE_CURRENT_LIST_DIR}/../../../platform/ios/patches/tesseract-ios12.patch)
++endif()
++
+ list(APPEND CMAKE_ARGS
+     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+     # Project options.

@@ -1,0 +1,14 @@
+diff --git a/thirdparty/tesseract/CMakeLists.txt b/thirdparty/tesseract/CMakeLists.txt
+--- a/thirdparty/tesseract/CMakeLists.txt
++++ b/thirdparty/tesseract/CMakeLists.txt
+@@ -4,6 +4,10 @@ list(APPEND PATCH_FILES
+     no_debug_fonts.patch
+ )
+
++if(IOS)
++    list(APPEND PATCH_FILES ${CMAKE_CURRENT_LIST_DIR}/../../../platform/ios/patches/tesseract-ios12.patch)
++endif()
++
+ list(APPEND CMAKE_ARGS
+     -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+     # Project options.

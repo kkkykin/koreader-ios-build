@@ -1,0 +1,11 @@
+diff --git a/thirdparty/cmake_modules/koreader_targets.cmake b/thirdparty/cmake_modules/koreader_targets.cmake
+--- a/thirdparty/cmake_modules/koreader_targets.cmake
++++ b/thirdparty/cmake_modules/koreader_targets.cmake
+@@ -275,4 +275,7 @@ if(MONOLIBTIC)
+     function(setup_koreader_monolibtic)
++        if(IOS)
++            target_sources(koreader-monolibtic PRIVATE ${THIRDPARTY_DIR}/../../platform/ios/compat.c)
++        endif()
+         if(APPLE)
+             target_link_options(koreader-monolibtic PRIVATE -Wl,-dead_strip,-dead_strip_dylibs)
+         else()
