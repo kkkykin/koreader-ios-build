@@ -10,9 +10,9 @@ iOS 兼容代码来自 [hezi/koreader-ios](https://github.com/hezi/koreader-ios)
 
 1. 在 GitHub **Actions** 中选择 **Build iOS 12 AppSync IPA**。
 2. 点击 **Run workflow**，选择分支后运行。
-3. 成功后从 **Artifacts** 下载 `KOReader-ios12-arm64-appsync`，其中包含 IPA 和源码清单，保存 30 天。
+3. 成功后从 [Releases](https://github.com/kkkykin/koreader-ios-build/releases) 下载 IPA 和 `source-manifest.json`。Release 标签格式为 `<上游版本>-ios12-build-<构建编号>`（如 `v2026.07.2-ios12-build-3`）；重跑同一次构建会更新该 Release 的附件。
 
-IPA 构建仅手动触发，不自动追踪上游版本。分支 push/PR 会运行 Linux 补丁验证。构建无需 Apple 签名 secrets，原生构建缓存保存七天。
+IPA 构建仅手动触发，不自动追踪上游版本。分支 push/PR 会运行 Linux 补丁验证。构建无需 Apple 签名 secrets，发布使用内置 `GITHUB_TOKEN`，无需额外 secrets。Actions Artifacts 仍保留 IPA 和源码清单 30 天，原生构建缓存保存七天。
 
 ## 更新上游
 
