@@ -22,6 +22,10 @@ IPA 构建仅手动触发，不自动追踪上游版本。分支 push/PR 会运�
 
 IPA 使用 ad-hoc 签名，适用于越狱设备上的 **Filza + AppSync Unified**。目标为 iOS 12.0 及以上、arm64；云目录选择需要 iOS 14。iOS 12 真机兼容性仍需验证。
 
+## 启动日志
+
+每次应用进程启动时，`Documents/koreader-startup.log` 记录本次启动和运行期间的输出，上一份日志保存为 `Documents/koreader-startup.previous.log`，替换更早的备份。从后台回到前台不会轮换日志。日志操作失败时，应用继续启动。
+
 ## 许可
 
 保留 KOReader 的 [AGPL-3.0 许可](COPYING)及移植代码中的说明。第三方原生依赖遵循各自许可证。

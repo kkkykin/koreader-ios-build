@@ -47,7 +47,15 @@ static void ko_ios_open_startup_log(void) {
     }
     setenv("KO_HOME", directory.fileSystemRepresentation, 1);
     NSString *log = [directory stringByAppendingPathComponent:@"koreader-startup.log"];
-    int fd = open(log.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    NSString *previousLog = [directory stringByAppendingPathComponent:@"koreader-startup.previous.log"];
+    // rename replaces the older backup atomically and preserves the last run.
+    // If rotation fails, leave its log intact and continue without redirecting.
+    if (rename(log.fileSystemRepresentation, previousLog.fileSystemRepresentation) != 0
+            && errno != ENOENT) {
+        fprintf(stderr, "[%s]: startup log rotation failed: %s\n", LOGNAME, strerror(errno));
+        return;
+    }
+    int fd = open(log.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         fprintf(stderr, "[%s]: startup log open failed: %s\n", LOGNAME, strerror(errno));
         return;
